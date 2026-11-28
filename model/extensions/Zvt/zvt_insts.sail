@@ -16,9 +16,19 @@
 //   2. legality, by the core's legal_<class> (zvt_core.sail);
 //   3. the semantic function, by the core, with the shell reading and writing
 //      the architectural state;
-//   4. the status updates: MS Dirty if a tile byte was written, Initial
-//      after vtdiscard; VS Dirty and vstart = 0 by set_vstart; FS Dirty for
-//      the floating-point arithmetic instructions.
+//   4. the status updates: MS Dirty after an instruction that accesses tile
+//      state (zvt_finish says exactly when), Initial after vtdiscard; VS
+//      Dirty and vstart = 0 by set_vstart; FS Dirty for a floating-point
+//      arithmetic instruction that raises a flag.
+// Where [VME] or [V] permits more than one behavior and this model had to
+// choose, it makes the choice Spike (riscv-isa-sim) makes, so that the two
+// can be compared instruction for instruction.  Each such place has a comment
+// that names the other permitted behavior: zvt_finish (MS), zvt_tss_canon in
+// zvt_core.sail (reserved TSS bits), zvt_move_vstart_ok (a nonzero vstart),
+// the arithmetic execute clause (the tile specifier of vtmms and vtmmu; FS;
+// vtfmm[.alt] with tk = 0),
+// zvt_legal_arith in zvt_core.sail (an invalid frm), and vext_vset_insts.sail
+// (vset[i]vl[i] with rs1 = rd = x0).
 // Encodings and assembly syntax are from src/unpriv/zvt.adoc in
 // riscv/riscv-isa-manual at commit 0ea90b9437f0f859a472b51eee81adb0769b61e8
 // (CC-BY-4.0), cited as [VME].  [VME] gives no assembly syntax for some
@@ -62,11 +72,22 @@ function zvt_sd(s : Mstatus) -> bits(1) =
   bool_to_bit(extStatus_map(s[FS]) == Dirty | extStatus_map(s[XS]) == Dirty
               | extStatus_map(s[VS]) == Dirty | extStatus_map(s[MS]) == Dirty)
 
-// The end of every Zvt instruction that completes: MS Dirty if a tile byte
-// was written (MS never becomes Dirty otherwise), then vstart = 0, which also
-// sets VS Dirty.
-function zvt_finish(wrote : bool) -> unit = {
-  if wrote then dirty_m_context();
+// The end of every Zvt instruction that completes: MS Dirty if asked, then
+// vstart = 0, which also sets VS Dirty.
+//
+// When MS becomes Dirty.  [VME] requires MS Dirty after an instruction that
+// changes tile state, and lets it become Dirty at any other time.  This model
+// makes the choice Spike (riscv-isa-sim) makes: MS becomes Dirty after every
+// instruction that accesses tile state and passes its checks, whether or not
+// it writes a tile byte.  That is every load, store, move, vtzero, vtmms and
+// vtmmu, a load or store that then faults on an element included, and
+// vtfmm[.alt] unless tk = 0.  (Spike's vtfmm[.alt] with tk = 0 does nothing,
+// and leaves MS and VS as they were; the arithmetic execute clause returns
+// before it reaches this function.  Its vtmms and vtmmu with tk = 0 do not.)
+// vtdiscard sets MS to Initial.  The narrowest permitted choice would be
+// Dirty only when a tile byte is written.
+function zvt_finish(ms_dirty : bool) -> unit = {
+  if ms_dirty then dirty_m_context();
   set_vstart(zeros())
 }
 
@@ -253,39 +274,34 @@ function clause execute ZVT_VTLE(eewb, rs2, rs1) = {
   if zvt_tile_state_off() then return Illegal_Instruction();
   let w = zvt_eew_bytes(eewb);
   let eew = 8 * w;
-  let tss = X(rs2);
+  let tss = zvt_tss_canon(eew, X(rs2));
   let vt = vtype;
   if not(zvt_legal_ldst(vt, mtype, eew, tss)) then return Illegal_Instruction();
+  // MS is Dirty from here on, whatever follows (see zvt_finish).
+  dirty_m_context();
   let base = X(rs1);
   let cur_vl = unsigned(vl);
   let vst = unsigned(vstart);
-  if cur_vl <= vst then { zvt_finish(false); return RETIRE_SUCCESS };
+  if cur_vl <= vst then { zvt_finish(true); return RETIRE_SUCCESS };
   let tl = zvt_read_tiles();
   let tail = zvt_subset_tail(tl, eew, tss, cur_vl, vst);
-  let tail_wrote = zvt_tail_ones() & max(vst, zvt_body_end(cur_vl, eew)) < zvt_ete(eew);
   if zvt_misaligned(base, eew) then {
     zvt_write_tiles(tl, tail);
-    if tail_wrote then dirty_m_context();
     return zvt_misaligned_trap(base, eew, vst, true)
   };
   var out : zvt_tiles = tl;
-  var wrote : bool = false;
   foreach (j from vst to (zvt_body_end(cur_vl, eew) - 1)) {
     set_vstart(to_bits_truncate(j));
     match vmem_read(rs1, to_bits_truncate(xlen, j * w), w, Load(Vector), false, false, false) {
-      Ok(x)  => {
-        out = zvt_load_elem(out, eew, tss, j, zero_extend(64, x));
-        wrote = true;
-      },
+      Ok(x)  => out = zvt_load_elem(out, eew, tss, j, zero_extend(64, x)),
       Err(e) => {
         zvt_write_tiles(tl, zvt_subset_tail(out, eew, tss, cur_vl, vst));
-        if wrote | tail_wrote then dirty_m_context();
         return e
       },
     }
   };
   zvt_write_tiles(tl, zvt_subset_tail(out, eew, tss, cur_vl, vst));
-  zvt_finish(wrote | tail_wrote);
+  zvt_finish(true);
   RETIRE_SUCCESS
 }
 
@@ -305,12 +321,14 @@ function clause execute ZVT_VTSE(eewb, rs2, rs1) = {
   if zvt_tile_state_off() then return Illegal_Instruction();
   let w = zvt_eew_bytes(eewb);
   let eew = 8 * w;
-  let tss = X(rs2);
+  let tss = zvt_tss_canon(eew, X(rs2));
   if not(zvt_legal_ldst(vtype, mtype, eew, tss)) then return Illegal_Instruction();
+  // MS is Dirty from here on, although a store writes no tile (see zvt_finish).
+  dirty_m_context();
   let base = X(rs1);
   let cur_vl = unsigned(vl);
   let vst = unsigned(vstart);
-  if cur_vl <= vst then { zvt_finish(false); return RETIRE_SUCCESS };
+  if cur_vl <= vst then { zvt_finish(true); return RETIRE_SUCCESS };
   if zvt_misaligned(base, eew) then return zvt_misaligned_trap(base, eew, vst, false);
   let tl = zvt_read_tiles();
   foreach (j from vst to (zvt_body_end(cur_vl, eew) - 1)) {
@@ -322,7 +340,7 @@ function clause execute ZVT_VTSE(eewb, rs2, rs1) = {
       Err(e)    => return e,
     }
   };
-  zvt_finish(false);
+  zvt_finish(true);
   RETIRE_SUCCESS
 }
 
@@ -338,16 +356,27 @@ mapping clause encdec = ZVT_VTMV_V_T(rs1, vd)
   <-> 0b010000 @ 0b1 @ 0b11111 @ encdec_reg(rs1) @ 0b110 @ encdec_vreg(vd) @ 0b1010111
   when currentlyEnabled(Ext_Zvtbase)
 
+// A move with vstart != 0 is illegal.  [VME] defines a move's body elements
+// from vstart, and [V] permits an illegal-instruction exception for "a value
+// of vstart that the implementation can never produce when executing that
+// same instruction with the same vtype setting".  A move cannot fault, and
+// this model does not interrupt one, so it never leaves a nonzero vstart.
+// Spike (riscv-isa-sim) raises the exception, and so does this model.  The
+// other permitted behavior is to run from vstart, which zvt_vtmv_v_t and
+// zvt_vtmv_t_v still implement.
+function zvt_move_vstart_ok() -> bool = unsigned(vstart) == 0
+
 // vtmv.v.t reads tile state, so MS Off makes it illegal; it writes none.
 function clause execute ZVT_VTMV_V_T(rs1, vd) = {
   if zvt_tile_state_off() then return Illegal_Instruction();
   let vt = vtype;
-  let tss = X(rs1);
+  let tss = zvt_tss_canon(zvt_move_tew(vt), X(rs1));
   let vdn = unsigned(vregidx_bits(vd));
-  if not(zvt_legal_move(vt, mtype, vdn, tss)) then return Illegal_Instruction();
+  if not(zvt_legal_move(vt, mtype, vdn, tss)) | not(zvt_move_vstart_ok())
+  then return Illegal_Instruction();
   let vr = zvt_read_vregs();
   zvt_write_vregs(vr, zvt_vtmv_v_t(zvt_read_tiles(), vr, vt, unsigned(vl), unsigned(vstart), vdn, tss));
-  zvt_finish(false);
+  zvt_finish(true);
   RETIRE_SUCCESS
 }
 
@@ -363,14 +392,15 @@ mapping clause encdec = ZVT_VTMV_T_V(vs2, rs1)
 function clause execute ZVT_VTMV_T_V(vs2, rs1) = {
   if zvt_tile_state_off() then return Illegal_Instruction();
   let vt = vtype;
-  let tss = X(rs1);
+  let tss = zvt_tss_canon(zvt_move_tew(vt), X(rs1));
   let vs2n = unsigned(vregidx_bits(vs2));
-  if not(zvt_legal_move(vt, mtype, vs2n, tss)) then return Illegal_Instruction();
+  if not(zvt_legal_move(vt, mtype, vs2n, tss)) | not(zvt_move_vstart_ok())
+  then return Illegal_Instruction();
   let cur_vl = unsigned(vl);
   let vst = unsigned(vstart);
   let tl = zvt_read_tiles();
   zvt_write_tiles(tl, zvt_vtmv_t_v(tl, zvt_read_vregs(), vt, cur_vl, vst, vs2n, tss));
-  zvt_finish(zvt_subset_wrote(zvt_move_tew(vt), cur_vl, vst));
+  zvt_finish(true);
   RETIRE_SUCCESS
 }
 
@@ -409,22 +439,36 @@ function clause execute ZVT_ARITH(op, t, vs2, vs1) = {
   let vt = vtype;
   let mt = mtype;
   let frm = fcsr[FRM];
-  let mtd = unsigned(t @ 0b0);
+  // vtmms and vtmmu ignore bit 1 of the tile specifier (t[1], the low bit of
+  // the encoded field): they have TEW = 32 only, where a specifier with that
+  // bit set is invalid, and [VME] makes the instruction reserved.  Spike
+  // (riscv-isa-sim) ignores the bit in these two instructions and so does
+  // this model.  The other permitted behavior is an illegal-instruction
+  // exception, which zvt_legal_arith still raises for vtfmm[.alt], as Spike
+  // does.
+  let mtd = if fp then unsigned(t @ 0b0) else unsigned(t[2 .. 1] @ 0b00);
   let vs2n = unsigned(vregidx_bits(vs2));
   let vs1n = unsigned(vregidx_bits(vs1));
   if not(zvt_legal_arith(vt, mt, unsigned(vstart), frm, op, mtd, vs2n, vs1n))
   then return Illegal_Instruction();
+  // vtfmm[.alt] with tk = 0 computes nothing, and here it changes no state at
+  // all: MS and VS stay as they were, as in Spike (riscv-isa-sim).  vstart is
+  // already 0.  [VME] and [V] also permit MS and VS to become Dirty, which
+  // is what vtmms and vtmmu with tk = 0 do below, again as in Spike.
+  if fp & unsigned(mt[tk]) == 0 then return RETIRE_SUCCESS;
   let cur_vl = unsigned(vl);
   let tl = zvt_read_tiles();
   let (tl', fl) = zvt_arith(tl, zvt_read_vregs(), vt, mt, cur_vl, frm, op, mtd, vs2n, vs1n);
   zvt_write_tiles(tl, tl');
-  // This model marks FS Dirty for every instruction that accesses fcsr;
-  // accrue_fflags alone follows fflags_dirty_policy.
-  if fp then {
+  // FS becomes Dirty only when the instruction raises a flag, as in Spike
+  // (riscv-isa-sim): an instruction that raises none changes no
+  // floating-point state.  The privileged architecture also permits FS Dirty
+  // after every instruction that accesses fcsr.
+  if fp & fl != zeros() then {
     accrue_fflags(fl);
     dirty_fd_context();
   };
-  zvt_finish(zvt_arith_wrote(vt, mt, cur_vl, op));
+  zvt_finish(true);
   RETIRE_SUCCESS
 }
 
@@ -448,7 +492,7 @@ function clause execute ZVT_VTZERO(t) = {
   let cur_vl = unsigned(vl);
   let tl = zvt_read_tiles();
   zvt_write_tiles(tl, zvt_vtzero(tl, vt, mt, cur_vl, mtd));
-  zvt_finish(zvt_vtzero_wrote(vt, mt, cur_vl));
+  zvt_finish(true);
   RETIRE_SUCCESS
 }
 
@@ -468,7 +512,11 @@ mapping clause encdec = ZVT_VTDISCARD()
 // but not because mtwiden is 0.
 function clause execute ZVT_VTDISCARD() = {
   if zvt_tile_state_off() then return Illegal_Instruction();
-  if not(zvt_legal_vtdiscard(vtype)) then return Illegal_Instruction();
+  // vstart != 0 is illegal, as for a move (see zvt_move_vstart_ok):
+  // vtdiscard does not read vstart and cannot leave it nonzero, and Spike
+  // (riscv-isa-sim) raises the exception.
+  if not(zvt_legal_vtdiscard(vtype)) | not(zvt_move_vstart_ok())
+  then return Illegal_Instruction();
   mstatus[MS] = extStatus_map(zvt_ms_after(false, true, extStatus_map(mstatus[MS])));
   mstatus[SD] = zvt_sd(mstatus);
   long_csr_write_callback("mstatus", "mstatush", read_mstatus().bits);

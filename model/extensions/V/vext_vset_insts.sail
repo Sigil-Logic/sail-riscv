@@ -93,16 +93,11 @@ function calculate_new_vl(AVL : xlenbits, VLMAX : range(1, vlen)) -> range(0, vl
 }
 
 // With rs1 = rd = x0, vset[i]vl[i] keeps vl, and [V] reserves that form
-// when vill was set beforehand or when VLMAX would change.  sail-riscv sets
-// vill in both cases.  With Zvt enabled, this model instead raises
-// an illegal-instruction exception in both reserved cases, as it does for
-// the reserved cases of Zvt itself.  Without Zvt, V's behavior is unchanged.
-function zvt_keep_vl_reserved_illegal() -> bool = currentlyEnabled(Ext_Zvtbase)
-
-// The first reserved case: rs1 = rd = x0 with vill set beforehand.
-function zvt_keep_vl_after_vill(rs1 : regidx, rd : regidx) -> bool =
-  zvt_keep_vl_reserved_illegal() & rs1 == zreg & rd == zreg & not(valid_vtype())
-
+// when vill was set beforehand or when VLMAX would change.  Zvt does not
+// change this: both reserved cases go to handle_illegal_vtype, whose behavior
+// extensions.V.reserved_behavior.illegal_vtype configures.  Its default sets
+// vill, which is what Spike (riscv-isa-sim) does; the other permitted
+// behavior is an illegal-instruction exception.
 // Execute vsetvl, vsetvli, or vsetivli.
 private function execute_vsetvl_type(
   altfmt : bits(1),
@@ -132,15 +127,9 @@ private function execute_vsetvl_type(
   // - Also some cases require that VLMAX doesn't change (i.e. LMUL/SEW is constant).
   if SEW_pow_new > elen_exp |
      SEW_pow_new > (LMUL_pow_new + elen_exp) |
-     (requires_fixed_vlmax & not(zvt_keep_vl_reserved_illegal()) & (lmul_sew_ratio != lmul_sew_ratio_new | not(valid_vtype()))) then {
+     (requires_fixed_vlmax & (lmul_sew_ratio != lmul_sew_ratio_new | not(valid_vtype()))) then {
     return handle_illegal_vtype(rd);
   };
-
-  // The second reserved case: with rs1 = rd = x0, a change of VLMAX is an
-  // illegal-instruction exception when Zvt is enabled (a prior vill is
-  // checked first, in zvt_keep_vl_after_vill).
-  if requires_fixed_vlmax & zvt_keep_vl_reserved_illegal() & lmul_sew_ratio != lmul_sew_ratio_new
-  then return Illegal_Instruction();
 
   let VLMAX = 2 ^ (LMUL_pow_new + vlen_exp - SEW_pow_new);
 
@@ -176,8 +165,6 @@ mapping clause encdec = VSETVLI(vtr, ma, ta, sew, lmul, rs1, rd)
   when currentlyEnabled(Ext_Zve32x)
 
 function clause execute VSETVLI(vtr, ma, ta, sew, lmul, rs1, rd) = {
-  if zvt_keep_vl_after_vill(rs1, rd) then return Illegal_Instruction();
-
   // vtr is vtype[10:8]: bit 8 is altfmt, bits 10:9 are reserved.
   if vtr[2 .. 1] != zeros() | (vtr[0 .. 0] == 0b1 & not(zvt_altfmt_supported(sew)))
   then return handle_illegal_vtype(rd);
@@ -204,8 +191,6 @@ mapping clause encdec = VSETVL(rs2, rs1, rd)
   when currentlyEnabled(Ext_Zve32x)
 
 function clause execute VSETVL(rs2, rs1, rd) = {
-  if zvt_keep_vl_after_vill(rs1, rd) then return Illegal_Instruction();
-
   let vt = Mk_Vtype(X(rs2));
 
   if vt[vill] == 0b1 | vt[reserved] != zeros()

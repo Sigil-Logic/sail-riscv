@@ -182,6 +182,21 @@ function zvt_tss_elem(tss : xlenbits, j : int) -> (int, int) =
 function zvt_tss_ok(tew : int, tss : xlenbits) -> bool =
   not(zvt_tss_reserved(tss)) & zvt_tss_pattern(tss) <= 1 & zvt_tss_index(tss) < zvt_ete(tew)
 
+// The reserved bits of a TSS are ignored: the pattern is taken modulo 2, the
+// index modulo ETE (a power of 2), and bits XLEN-1:31 are not read.  [VME]
+// reserves a pattern above 1, an index of at least ETE and those high bits,
+// and notes that most implementations are expected to ignore them, "taking
+// pattern mod 2, and taking the index within the pattern mod ETE".  Spike
+// (riscv-isa-sim) does so, and this model makes the same choice.
+// The other behavior [VME] permits is an illegal-instruction exception:
+// that is zvt_tss_ok applied to the TSS as given, without this function.
+// Each instruction that takes a TSS passes it through this function first,
+// so the check by zvt_tss_ok that follows then always holds.
+function zvt_tss_canon(tew : int, tss : xlenbits) -> xlenbits = {
+  let index : bits(24) = tss[23 .. 0] & to_bits_truncate(24, zvt_ete(tew) - 1);
+  zero_extend(0b0 @ tss[30 .. 27] @ 0b00 @ tss[24 .. 24] @ index)
+}
+
 // ---- Arithmetic formats -----------------------------------------------------
 
 enum zvt_fmt = {
@@ -245,8 +260,13 @@ function zvt_legal_vtzero(vt : Vtype, mt : Mtype, vst : int, mtd : int) -> bool 
   vt[vill] == 0b0 & zvt_configured(mt) & vst == 0
   & zvt_valid_tile(zvt_vtzero_tew(vt, mt), mtd)
 
-// The four arithmetic instructions.  frm is checked at SEW >= 32, which
-// rounds with it; an invalid frm is then illegal (this model's reading of [VME]).
+// The four arithmetic instructions.  An invalid frm makes the floating-point
+// ones illegal at every SEW, although at SEW <= 16 they round to odd and do
+// not use the rounding mode: [V] reserves the use of an invalid frm "by any
+// vector floating-point instruction--even those that do not depend on the
+// rounding mode".  Spike (riscv-isa-sim) raises an illegal-instruction
+// exception there, and so does this model.  The other behavior the
+// reservation permits is to execute at SEW <= 16.
 function zvt_legal_arith(vt : Vtype, mt : Mtype, vst : int, frm : bits(3),
                          op : zvt_arith_op, mtd : int, vs2 : int, vs1 : int) -> bool = {
   let sw = zvt_sew(vt);
@@ -259,7 +279,7 @@ function zvt_legal_arith(vt : Vtype, mt : Mtype, vst : int, frm : bits(3),
   vt[vill] == 0b0 & zvt_configured(mt) & row_ok & vst == 0
   & zvt_mod(mtd, 2) == 0 & zvt_valid_tile(sw * tw, mtd)
   & zvt_operand_ok(vt, km, vs2) & zvt_operand_ok(vt, km, vs1)
-  & (not(zvt_is_fp_op(op)) | sw < 32 | unsigned(frm) <= 4)
+  & (not(zvt_is_fp_op(op)) | unsigned(frm) <= 4)
 }
 
 // vtmv.v.t and vtmv.t.v.
@@ -564,42 +584,6 @@ function zvt_vtzero(tl : zvt_tiles, vt : Vtype, mt : Mtype, cur_vl : int, mtd : 
     }
   };
   out
-}
-
-// ---- Whether a tile byte is written ----------------------------------------
-//
-// In this model, MS becomes Dirty when an instruction writes any tile byte,
-// whether or not its value changes, which [VME] makes implementation-defined
-// since 88e404c; so the execute clauses cannot infer it by
-// comparing tile values.  These predicates say whether an instruction writes
-// at least one tile byte.  ETE is at least 2, so element (0, 0) is always in
-// range.
-
-// arith writes when the row is a computation and tm, tn and tk are nonzero.
-function zvt_arith_wrote(vt : Vtype, mt : Mtype, cur_vl : int, op : zvt_arith_op) -> bool = {
-  let sw = zvt_sew(vt);
-  let tw = zvt_twiden(mt[mtwiden]);
-  let row_ok : bool = match zvt_type_row(op, sw, tw, vt[altfmt] == 0b1) {
-    Some(fa, _, _, _) => fa != ZVT_Int32,
-    None()            => false,
-  };
-  row_ok & unsigned(mt[tm]) > 0 & zvt_dim_tn(cur_vl, sw * tw) > 0 & unsigned(mt[tk]) > 0
-}
-
-// vtzero writes its body, if non-empty, and its tail under the ones policy.
-function zvt_vtzero_wrote(vt : Vtype, mt : Mtype, cur_vl : int) -> bool = {
-  let tew = zvt_vtzero_tew(vt, mt);
-  let m = unsigned(mt[tm]);
-  let n = zvt_dim_tn(cur_vl, tew);
-  let e = zvt_ete(tew);
-  (m > 0 & n > 0) | (zvt_tail_ones() & (m < e | n < e))
-}
-
-// vtmv.t.v, and vtle without a fault, write the body vstart .. body_end - 1
-// and, under the ones policy, the tail max(vstart, body_end) .. ETE - 1.
-function zvt_subset_wrote(tew : int, cur_vl : int, vst : int) -> bool = {
-  let be = min(cur_vl, zvt_ete(tew));  // body_end
-  vst < cur_vl & (vst < be | (zvt_tail_ones() & max(vst, be) < zvt_ete(tew)))
 }
 
 // ---- Moves ([VME] Move Tile Subset between Tile State and Vector Registers)
