@@ -18,15 +18,18 @@
 //      the architectural state;
 //   4. the status updates: MS Dirty after an instruction that accesses tile
 //      state (zvt_finish says exactly when), Initial after vtdiscard; VS
-//      Dirty and vstart = 0 by set_vstart; FS Dirty for a floating-point
-//      arithmetic instruction that raises a flag.
+//      Dirty and vstart = 0 by set_vstart, after every Zvt instruction; FS
+//      Dirty after every floating-point arithmetic instruction.  [VME]
+//      (Context Status) requires the last two: for VS every Zvt instruction
+//      is considered to modify vector state, and for FS every Zvt
+//      instruction that implicitly accesses fcsr is considered to modify
+//      floating-point state.
 // Where [VME] or [V] permits more than one behavior and this model had to
 // choose, it makes the choice Spike (riscv-isa-sim) makes, so that the two
 // can be compared instruction for instruction.  Each such place has a comment
 // that names the other permitted behavior: zvt_finish (MS), zvt_tss_canon in
 // zvt_core.sail (reserved TSS bits), zvt_move_vstart_ok (a nonzero vstart),
-// the arithmetic execute clause (the tile specifier of vtmms and vtmmu; FS;
-// vtfmm[.alt] with tk = 0),
+// the arithmetic execute clause (the tile specifier of vtmms and vtmmu),
 // zvt_legal_arith in zvt_core.sail (an invalid frm), and vext_vset_insts.sail
 // (vset[i]vl[i] with rs1 = rd = x0).
 // Encodings and assembly syntax are from src/unpriv/zvt.adoc in
@@ -81,9 +84,10 @@ function zvt_sd(s : Mstatus) -> bits(1) =
 // instruction that accesses tile state and passes its checks, whether or not
 // it writes a tile byte.  That is every load, store, move, vtzero, vtmms and
 // vtmmu, a load or store that then faults on an element included, and
-// vtfmm[.alt] unless tk = 0.  (Spike's vtfmm[.alt] with tk = 0 does nothing,
-// and leaves MS and VS as they were; the arithmetic execute clause returns
-// before it reaches this function.  Its vtmms and vtmmu with tk = 0 do not.)
+// vtfmm[.alt] unless tk = 0.  A vtfmm[.alt] with tk = 0 writes no tile, and
+// Spike leaves MS as it was; so does this model (the arithmetic execute
+// clause passes ms_dirty = false).  A vtmms or vtmmu with tk = 0 writes no
+// tile either, but Spike makes MS Dirty after it, and so does this model.
 // vtdiscard sets MS to Initial.  The narrowest permitted choice would be
 // Dirty only when a tile byte is written.
 function zvt_finish(ms_dirty : bool) -> unit = {
@@ -451,24 +455,28 @@ function clause execute ZVT_ARITH(op, t, vs2, vs1) = {
   let vs1n = unsigned(vregidx_bits(vs1));
   if not(zvt_legal_arith(vt, mt, unsigned(vstart), frm, op, mtd, vs2n, vs1n))
   then return Illegal_Instruction();
-  // vtfmm[.alt] with tk = 0 computes nothing, and here it changes no state at
-  // all: MS and VS stay as they were, as in Spike (riscv-isa-sim).  vstart is
-  // already 0.  [VME] and [V] also permit MS and VS to become Dirty, which
-  // is what vtmms and vtmmu with tk = 0 do below, again as in Spike.
-  if fp & unsigned(mt[tk]) == 0 then return RETIRE_SUCCESS;
   let cur_vl = unsigned(vl);
   let tl = zvt_read_tiles();
   let (tl', fl) = zvt_arith(tl, zvt_read_vregs(), vt, mt, cur_vl, frm, op, mtd, vs2n, vs1n);
   zvt_write_tiles(tl, tl');
-  // FS becomes Dirty only when the instruction raises a flag, as in Spike
-  // (riscv-isa-sim): an instruction that raises none changes no
-  // floating-point state.  The privileged architecture also permits FS Dirty
-  // after every instruction that accesses fcsr.
-  if fp & fl != zeros() then {
+  // FS becomes Dirty after every vtfmm[.alt] that passes its checks, whether
+  // or not it raises a flag, and whatever tm, tn and tk are: [VME] (Context
+  // Status) says that a Zvt instruction that implicitly accesses fcsr is
+  // considered to modify floating-point state.  This is not a choice, and
+  // Spike (riscv-isa-sim) differs here: it makes FS Dirty only when the
+  // instruction raises a flag.  accrue_fflags alone follows
+  // fflags_dirty_policy.
+  if fp then {
     accrue_fflags(fl);
     dirty_fd_context();
   };
-  zvt_finish(true);
+  // VS becomes Dirty after every instruction that reaches this point, by
+  // zvt_finish: [VME] (Context Status) says that every Zvt instruction is
+  // considered to modify vector state.  That includes vtfmm[.alt] with
+  // tk = 0, where Spike differs: it leaves VS as it was.  MS after that
+  // instruction is a choice (see zvt_finish), and there this model does as
+  // Spike does.
+  zvt_finish(not(fp & unsigned(mt[tk]) == 0));
   RETIRE_SUCCESS
 }
 
