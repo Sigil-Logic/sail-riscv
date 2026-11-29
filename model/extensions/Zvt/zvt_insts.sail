@@ -28,7 +28,8 @@
 // choose, it makes the choice Spike (riscv-isa-sim) makes, so that the two
 // can be compared instruction for instruction.  Each such place has a comment
 // that names the other permitted behavior: zvt_finish (MS), zvt_tss_canon in
-// zvt_core.sail (reserved TSS bits), zvt_move_vstart_ok (a nonzero vstart),
+// zvt_core.sail (reserved TSS bits), zvt_move_vstart_ok (a nonzero vstart,
+// by the configuration option of the vector arithmetic instructions),
 // zvt_legal_arith in zvt_core.sail (an invalid frm), and vext_vset_insts.sail
 // (vset[i]vl[i] with rs1 = rd = x0).  There is one exception, where this
 // model keeps the behavior the authors of [VME] recommend and Spike does
@@ -362,15 +363,20 @@ mapping clause encdec = ZVT_VTMV_V_T(rs1, vd)
   <-> 0b010000 @ 0b1 @ 0b11111 @ encdec_reg(rs1) @ 0b110 @ encdec_vreg(vd) @ 0b1010111
   when currentlyEnabled(Ext_Zvtbase)
 
-// A move with vstart != 0 is illegal.  [VME] defines a move's body elements
-// from vstart, and [V] permits an illegal-instruction exception for "a value
-// of vstart that the implementation can never produce when executing that
-// same instruction with the same vtype setting".  A move cannot fault, and
-// this model does not interrupt one, so it never leaves a nonzero vstart.
-// Spike (riscv-isa-sim) raises the exception, and so does this model.  The
-// other permitted behavior is to run from vstart, which zvt_vtmv_v_t and
-// zvt_vtmv_t_v still implement.
-function zvt_move_vstart_ok() -> bool = unsigned(vstart) == 0
+// Whether a move, or vtdiscard, may execute with the current vstart.  [VME]
+// defines a move's body elements from vstart, and [V] permits an
+// illegal-instruction exception for "a value of vstart that the
+// implementation can never produce when executing that same instruction with
+// the same vtype setting".  A move cannot fault, and this model does not
+// interrupt one, so it never leaves a nonzero vstart; nor does vtdiscard,
+// which has no elements.  The choice is the one this model already makes for
+// the vector arithmetic instructions and vmv.v.v, by the same option,
+// extensions.V.vstart.zero_required.arith (see illegal_vstart): when it is
+// true, the default, a nonzero vstart is illegal here, as in Spike
+// (riscv-isa-sim); when it is false, a move runs from vstart (zvt_vtmv_v_t
+// and zvt_vtmv_t_v) and vtdiscard executes.
+function zvt_move_vstart_ok() -> bool =
+  not(vstart_arith_zero_required) | unsigned(vstart) == 0
 
 // vtmv.v.t reads tile state, so MS Off makes it illegal; it writes none.
 function clause execute ZVT_VTMV_V_T(rs1, vd) = {
@@ -524,9 +530,9 @@ mapping clause encdec = ZVT_VTDISCARD()
 // but not because mtwiden is 0.
 function clause execute ZVT_VTDISCARD() = {
   if zvt_tile_state_off() then return Illegal_Instruction();
-  // vstart != 0 is illegal, as for a move (see zvt_move_vstart_ok):
-  // vtdiscard does not read vstart and cannot leave it nonzero, and Spike
-  // (riscv-isa-sim) raises the exception.
+  // A nonzero vstart is illegal by the same option as for a move (see
+  // zvt_move_vstart_ok): vtdiscard does not read vstart and cannot leave it
+  // nonzero, and Spike (riscv-isa-sim) raises the exception.
   if not(zvt_legal_vtdiscard(vtype)) | not(zvt_move_vstart_ok())
   then return Illegal_Instruction();
   mstatus[MS] = extStatus_map(zvt_ms_after(false, true, extStatus_map(mstatus[MS])));
