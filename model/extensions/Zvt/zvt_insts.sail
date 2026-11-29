@@ -29,9 +29,11 @@
 // can be compared instruction for instruction.  Each such place has a comment
 // that names the other permitted behavior: zvt_finish (MS), zvt_tss_canon in
 // zvt_core.sail (reserved TSS bits), zvt_move_vstart_ok (a nonzero vstart),
-// the arithmetic execute clause (the tile specifier of vtmms and vtmmu),
 // zvt_legal_arith in zvt_core.sail (an invalid frm), and vext_vset_insts.sail
-// (vset[i]vl[i] with rs1 = rd = x0).
+// (vset[i]vl[i] with rs1 = rd = x0).  There is one exception, where this
+// model keeps the behavior the authors of [VME] recommend and Spike does
+// otherwise: an invalid tile specifier in vtmms and vtmmu (the arithmetic
+// execute clause).
 // Encodings and assembly syntax are from src/unpriv/zvt.adoc in
 // riscv/riscv-isa-manual at commit 0ea90b9437f0f859a472b51eee81adb0769b61e8
 // (CC-BY-4.0), cited as [VME].  [VME] gives no assembly syntax for some
@@ -443,14 +445,16 @@ function clause execute ZVT_ARITH(op, t, vs2, vs1) = {
   let vt = vtype;
   let mt = mtype;
   let frm = fcsr[FRM];
-  // vtmms and vtmmu ignore bit 1 of the tile specifier (t[1], the low bit of
-  // the encoded field): they have TEW = 32 only, where a specifier with that
-  // bit set is invalid, and [VME] makes the instruction reserved.  Spike
-  // (riscv-isa-sim) ignores the bit in these two instructions and so does
-  // this model.  The other permitted behavior is an illegal-instruction
-  // exception, which zvt_legal_arith still raises for vtfmm[.alt], as Spike
-  // does.
-  let mtd = if fp then unsigned(t @ 0b0) else unsigned(t[2 .. 1] @ 0b00);
+  // A tile specifier that is invalid at the TEW makes each of the four
+  // instructions reserved ([VME]), and this model raises an illegal-instruction
+  // exception for all four (zvt_legal_arith), which is the behavior the
+  // authors of [VME] recommend for a reserved case.  Here this model does
+  // not make Spike's choice: Spike (riscv-isa-sim) ignores bit 1 of the
+  // specifier (t[1], the low bit of the encoded field) in vtmms and vtmmu,
+  // which have TEW = 32 only, so that it executes mt2, mt6, mt10 and mt14
+  // as mt0, mt4, mt8 and mt12.  For vtfmm[.alt] Spike raises the exception
+  // too.
+  let mtd = unsigned(t @ 0b0);
   let vs2n = unsigned(vregidx_bits(vs2));
   let vs1n = unsigned(vregidx_bits(vs1));
   if not(zvt_legal_arith(vt, mt, unsigned(vstart), frm, op, mtd, vs2n, vs1n))
