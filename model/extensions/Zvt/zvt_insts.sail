@@ -251,7 +251,9 @@ function zvt_eew_bytes(e : bits(2)) -> {1, 2, 4, 8} =
 
 // The misaligned-element exception (zvt_misaligned_exception), raised before
 // any access.  Every element shares base's alignment, so it is raised at
-// element vstart.  vstart is written (unchanged) through set_vstart, as on
+// element vstart.  The callers raise it only when element vstart is a body
+// element: with no body element, no element address is used and nothing is
+// raised.  vstart is written (unchanged) through set_vstart, as on
 // the other fault paths, so that VS becomes Dirty: this model marks VS Dirty
 // for every Zvt instruction that is not illegal, trapping ones included.
 function zvt_misaligned_trap(base : xlenbits, eew : int, vst : int, is_load : bool) -> ExecutionResult = {
@@ -276,7 +278,9 @@ mapping clause encdec = ZVT_VTLE(eew, rs2, rs1)
 // first fault, vstart is set to its index and the exception is returned; the
 // elements after it are unchanged.  The tile tail of the subset is written
 // under the ones tail policy both on completion and on a fault, before the
-// exception is returned.
+// exception is returned.  The body is empty when vstart >= body_end, which
+// vstart < vl allows when vl > ETE: then nothing is read and no exception is
+// raised, a misaligned base included, and the tile tail is still written.
 function clause execute ZVT_VTLE(eewb, rs2, rs1) = {
   if zvt_tile_state_off() then return Illegal_Instruction();
   let w = zvt_eew_bytes(eewb);
@@ -292,12 +296,13 @@ function clause execute ZVT_VTLE(eewb, rs2, rs1) = {
   if cur_vl <= vst then { zvt_finish(true); return RETIRE_SUCCESS };
   let tl = zvt_read_tiles();
   let tail = zvt_subset_tail(tl, eew, tss, cur_vl, vst);
-  if zvt_misaligned(base, eew) then {
+  let bend = zvt_body_end(cur_vl, eew);
+  if vst < bend & zvt_misaligned(base, eew) then {
     zvt_write_tiles(tl, tail);
     return zvt_misaligned_trap(base, eew, vst, true)
   };
   var out : zvt_tiles = tl;
-  foreach (j from vst to (zvt_body_end(cur_vl, eew) - 1)) {
+  foreach (j from vst to (bend - 1)) {
     set_vstart(to_bits_truncate(j));
     match vmem_read(rs1, to_bits_truncate(xlen, j * w), w, Load(Vector), false, false, false) {
       Ok(x)  => out = zvt_load_elem(out, eew, tss, j, zero_extend(64, x)),
@@ -323,7 +328,9 @@ mapping clause encdec = ZVT_VTSE(eew, rs2, rs1)
 
 // vtse: elements vstart .. body_end - 1 are written in ascending order; at
 // the first fault, vstart is set to its index and the exception returned.
-// Memory has no tail, and tile storage is not written.
+// Memory has no tail, and tile storage is not written.  With no body element
+// (vstart >= body_end), nothing is written and no exception is raised, a
+// misaligned base included.
 function clause execute ZVT_VTSE(eewb, rs2, rs1) = {
   if zvt_tile_state_off() then return Illegal_Instruction();
   let w = zvt_eew_bytes(eewb);
@@ -336,9 +343,10 @@ function clause execute ZVT_VTSE(eewb, rs2, rs1) = {
   let cur_vl = unsigned(vl);
   let vst = unsigned(vstart);
   if cur_vl <= vst then { zvt_finish(true); return RETIRE_SUCCESS };
-  if zvt_misaligned(base, eew) then return zvt_misaligned_trap(base, eew, vst, false);
+  let bend = zvt_body_end(cur_vl, eew);
+  if vst < bend & zvt_misaligned(base, eew) then return zvt_misaligned_trap(base, eew, vst, false);
   let tl = zvt_read_tiles();
-  foreach (j from vst to (zvt_body_end(cur_vl, eew) - 1)) {
+  foreach (j from vst to (bend - 1)) {
     set_vstart(to_bits_truncate(j));
     let data = zvt_store_elem(tl, eew, tss, j);
     match vmem_write(rs1, to_bits_truncate(xlen, j * w), w, data[(8 * w - 1) .. 0], Store(Vector), false, false, false) {
