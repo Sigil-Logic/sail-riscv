@@ -39,6 +39,11 @@
 // riscv/riscv-isa-manual at commit 0ea90b9437f0f859a472b51eee81adb0769b61e8
 // (CC-BY-4.0), cited as [VME].  [VME] gives no assembly syntax for some
 // instructions; the comments say where this model chooses one.
+//
+// Sail: this model was written and tested with Sail release 0.20.3, and is
+// built with rems-project/sail commit 996bda46dbda6fdf1290fa2ffb01a3eac7536746
+// (branch sail2, after 0.20.3).  The base model is riscv/sail-riscv at
+// commit dc286e66aecf4f6cc2dd6b2716be1067d1664f99.
 
 // ---- Shell helpers ----------------------------------------------------------
 
@@ -87,11 +92,10 @@ function zvt_sd(s : Mstatus) -> bits(1) =
 // instruction that accesses tile state and passes its checks, whether or not
 // it writes a tile byte.  That is every load, store, move, vtzero, vtmms and
 // vtmmu, a load or store that then faults on an element included, and
-// vtfmm[.alt] unless tk = 0.  A vtfmm[.alt] with tk = 0 writes no tile, and
-// Spike leaves MS as it was; so does this model (the arithmetic execute
-// clause passes ms_dirty = false).  A vtmms or vtmmu with tk = 0 writes no
-// tile either, but Spike makes MS Dirty after it, and so does this model.
-// vtdiscard sets MS to Initial.  The narrowest permitted choice would be
+// vtfmm[.alt].  A vtfmm[.alt], vtmms or vtmmu with tk = 0 writes no tile,
+// but Spike makes MS Dirty after it, and so does this model.  (Spike before
+// riscv-isa-sim commit 5b7287f2 left MS as it was after a vtfmm[.alt] with
+// tk = 0, and so did this model.)  vtdiscard sets MS to Initial.  The narrowest permitted choice would be
 // Dirty only when a tile byte is written.
 function zvt_finish(ms_dirty : bool) -> unit = {
   if ms_dirty then dirty_m_context();
@@ -462,12 +466,11 @@ function clause execute ZVT_ARITH(op, t, vs2, vs1) = {
   // A tile specifier that is invalid at the TEW makes each of the four
   // instructions reserved ([VME]), and this model raises an illegal-instruction
   // exception for all four (zvt_legal_arith), which is the behavior the
-  // authors of [VME] recommend for a reserved case.  Here this model does
-  // not make Spike's choice: Spike (riscv-isa-sim) ignores bit 1 of the
-  // specifier (t[1], the low bit of the encoded field) in vtmms and vtmmu,
-  // which have TEW = 32 only, so that it executes mt2, mt6, mt10 and mt14
-  // as mt0, mt4, mt8 and mt12.  For vtfmm[.alt] Spike raises the exception
-  // too.
+  // authors of [VME] recommend for a reserved case.  Spike (riscv-isa-sim)
+  // ignored bit 1 of the specifier (t[1], the low bit of the encoded field)
+  // in vtmms and vtmmu, which have TEW = 32 only, executing mt2, mt6, mt10
+  // and mt14 as mt0, mt4, mt8 and mt12, until its commit f6aabb5c; since
+  // then it raises the exception for all four, as this model does.
   let mtd = unsigned(t @ 0b0);
   let vs2n = unsigned(vregidx_bits(vs2));
   let vs1n = unsigned(vregidx_bits(vs1));
@@ -480,9 +483,10 @@ function clause execute ZVT_ARITH(op, t, vs2, vs1) = {
   // FS becomes Dirty after every vtfmm[.alt] that passes its checks, whether
   // or not it raises a flag, and whatever tm, tn and tk are: [VME] (Context
   // Status) says that a Zvt instruction that implicitly accesses fcsr is
-  // considered to modify floating-point state.  This is not a choice, and
-  // Spike (riscv-isa-sim) differs here: it makes FS Dirty only when the
-  // instruction raises a flag.  accrue_fflags alone follows
+  // considered to modify floating-point state.  This is not a choice.
+  // Spike (riscv-isa-sim) made FS Dirty only when the instruction raised a
+  // flag until its commit cd4507a2, and does as this model does since.
+  // accrue_fflags alone follows
   // fflags_dirty_policy.
   if fp then {
     accrue_fflags(fl);
@@ -491,10 +495,10 @@ function clause execute ZVT_ARITH(op, t, vs2, vs1) = {
   // VS becomes Dirty after every instruction that reaches this point, by
   // zvt_finish: [VME] (Context Status) says that every Zvt instruction is
   // considered to modify vector state.  That includes vtfmm[.alt] with
-  // tk = 0, where Spike differs: it leaves VS as it was.  MS after that
-  // instruction is a choice (see zvt_finish), and there this model does as
-  // Spike does.
-  zvt_finish(not(fp & unsigned(mt[tk]) == 0));
+  // tk = 0 (Spike left VS as it was there until its commit 5b7287f2).  MS
+  // after every one of these instructions is Dirty, as in Spike: a choice
+  // (see zvt_finish).
+  zvt_finish(true);
   RETIRE_SUCCESS
 }
 

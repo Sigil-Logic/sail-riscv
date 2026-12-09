@@ -13,6 +13,11 @@
 // global constraint must be in scope in every module.  The prose
 // specification is src/unpriv/zvt.adoc in riscv/riscv-isa-manual at commit
 // 0ea90b9437f0f859a472b51eee81adb0769b61e8 (CC-BY-4.0).
+//
+// Sail: this model was written and tested with Sail release 0.20.3, and is
+// built with rems-project/sail commit 996bda46dbda6fdf1290fa2ffb01a3eac7536746
+// (branch sail2, after 0.20.3).  The base model is riscv/sail-riscv at
+// commit dc286e66aecf4f6cc2dd6b2716be1067d1664f99.
 
 // TE, the tile edge in elements at TEW <= 32 ([VME] Matrix Tile State).  [VME]
 // requires 4 <= TE <= VLEN/4, and the 14-bit mtype.tm field bounds TE by 8192.

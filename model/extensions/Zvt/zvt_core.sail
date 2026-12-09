@@ -19,6 +19,11 @@
 // src/unpriv/vector-common.adoc at the same commit.  Where [VME] leaves a
 // choice open, or is silent, the comments say which choice this model makes.
 //
+// Sail: this model was written and tested with Sail release 0.20.3, and is
+// built with rems-project/sail commit 996bda46dbda6fdf1290fa2ffb01a3eac7536746
+// (branch sail2, after 0.20.3).  The base model is riscv/sail-riscv at
+// commit dc286e66aecf4f6cc2dd6b2716be1067d1664f99.
+//
 // Numbers are Sail ints.  zvt_div and zvt_mod are total, with x / 0 = 0 and
 // x mod 0 = x, so that no definition needs a separate nonzero-divisor case.
 
