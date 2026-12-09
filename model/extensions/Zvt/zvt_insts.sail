@@ -31,10 +31,10 @@
 // zvt_core.sail (reserved TSS bits), zvt_move_vstart_ok (a nonzero vstart,
 // by the configuration option of the vector arithmetic instructions),
 // zvt_legal_arith in zvt_core.sail (an invalid frm), and vext_vset_insts.sail
-// (vset[i]vl[i] with rs1 = rd = x0).  There is one exception, where this
-// model keeps the behavior the authors of [VME] recommend and Spike does
-// otherwise: an invalid tile specifier in vtmms and vtmmu (the arithmetic
-// execute clause).
+// (vset[i]vl[i] with rs1 = rd = x0).  An invalid tile specifier in vtmms
+// and vtmmu raises the exception the authors of [VME] recommend, as Spike
+// has since its commit f6aabb5c; before it, this was the one exception (the
+// arithmetic execute clause).
 // Encodings and assembly syntax are from src/unpriv/zvt.adoc in
 // riscv/riscv-isa-manual at commit 0ea90b9437f0f859a472b51eee81adb0769b61e8
 // (CC-BY-4.0), cited as [VME].  [VME] gives no assembly syntax for some
